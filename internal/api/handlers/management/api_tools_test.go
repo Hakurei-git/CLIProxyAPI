@@ -2,13 +2,53 @@ package management
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v7/sdk/config"
 )
+
+type apiToolsRecordingStore struct {
+	mu    sync.Mutex
+	saves []*coreauth.Auth
+}
+
+func (s *apiToolsRecordingStore) List(context.Context) ([]*coreauth.Auth, error) {
+	return nil, nil
+}
+
+func (s *apiToolsRecordingStore) Save(_ context.Context, auth *coreauth.Auth) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.saves = append(s.saves, auth.Clone())
+	return auth.FileName, nil
+}
+
+func (s *apiToolsRecordingStore) Delete(context.Context, string) error {
+	return nil
+}
+
+func (s *apiToolsRecordingStore) reset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.saves = nil
+}
+
+func (s *apiToolsRecordingStore) lastSave() *coreauth.Auth {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.saves) == 0 {
+		return nil
+	}
+	return s.saves[len(s.saves)-1].Clone()
+}
 
 func TestAPICallTransportDirectBypassesGlobalProxy(t *testing.T) {
 	t.Parallel()
@@ -220,5 +260,141 @@ func TestAuthByIndexDistinguishesSharedAPIKeysAcrossProviders(t *testing.T) {
 	}
 	if gotCompat.ID != compatAuth.ID {
 		t.Fatalf("authByIndex(compat) returned %q, want %q", gotCompat.ID, compatAuth.ID)
+	}
+}
+
+func TestResolveTokenForAuthRefreshesAndPersistsExpiredXAIOAuth(t *testing.T) {
+	t.Parallel()
+
+	var gotFormMu sync.Mutex
+	var gotForm map[string]string
+	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("method = %s, want POST", r.Method)
+		}
+		if errParseForm := r.ParseForm(); errParseForm != nil {
+			t.Errorf("ParseForm() error = %v", errParseForm)
+		}
+		gotFormMu.Lock()
+		gotForm = map[string]string{
+			"grant_type":    r.Form.Get("grant_type"),
+			"client_id":     r.Form.Get("client_id"),
+			"refresh_token": r.Form.Get("refresh_token"),
+		}
+		gotFormMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  "new-access",
+			"refresh_token": "new-refresh",
+			"token_type":    "Bearer",
+			"expires_in":    21600,
+		})
+	}))
+	defer tokenServer.Close()
+
+	store := &apiToolsRecordingStore{}
+	manager := coreauth.NewManager(store, nil, nil)
+	auth := &coreauth.Auth{
+		ID:       "xai-expired.json",
+		FileName: "xai-expired.json",
+		Provider: "xai",
+		Disabled: true,
+		Status:   coreauth.StatusDisabled,
+		Metadata: map[string]any{
+			"type":           "xai",
+			"auth_kind":      "oauth",
+			"access_token":   "old-access",
+			"refresh_token":  "old-refresh",
+			"token_endpoint": tokenServer.URL,
+			"expired":        time.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
+			"disabled":       true,
+		},
+	}
+	if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+		t.Fatalf("Register() error = %v", errRegister)
+	}
+	store.reset()
+
+	managedAuth, ok := manager.GetByID(auth.ID)
+	if !ok || managedAuth == nil {
+		t.Fatal("expected registered xAI auth")
+	}
+	h := &Handler{authManager: manager}
+	token, errResolve := h.resolveTokenForAuth(context.Background(), managedAuth)
+	if errResolve != nil {
+		t.Fatalf("resolveTokenForAuth() error = %v", errResolve)
+	}
+	if token != "new-access" {
+		t.Fatalf("token = %q, want new-access", token)
+	}
+
+	gotFormMu.Lock()
+	form := gotForm
+	gotFormMu.Unlock()
+	if form["grant_type"] != "refresh_token" {
+		t.Fatalf("grant_type = %q, want refresh_token", form["grant_type"])
+	}
+	if strings.TrimSpace(form["client_id"]) == "" {
+		t.Fatal("client_id is empty")
+	}
+	if form["refresh_token"] != "old-refresh" {
+		t.Fatalf("refresh_token = %q, want old-refresh", form["refresh_token"])
+	}
+
+	saved := store.lastSave()
+	if saved == nil {
+		t.Fatal("expected refreshed auth to be persisted")
+	}
+	if !saved.Disabled || saved.Status != coreauth.StatusDisabled {
+		t.Fatalf("disabled/status = %v/%s, want disabled", saved.Disabled, saved.Status)
+	}
+	if got := stringValue(saved.Metadata, "access_token"); got != "new-access" {
+		t.Fatalf("persisted access_token = %q, want new-access", got)
+	}
+	if got := stringValue(saved.Metadata, "refresh_token"); got != "new-refresh" {
+		t.Fatalf("persisted refresh_token = %q, want new-refresh", got)
+	}
+	if got := stringValue(saved.Metadata, "last_refresh"); got == "" {
+		t.Fatal("persisted last_refresh is empty")
+	}
+	if disabled, okDisabled := saved.Metadata["disabled"].(bool); !okDisabled || !disabled {
+		t.Fatalf("persisted metadata.disabled = %#v, want true", saved.Metadata["disabled"])
+	}
+}
+
+func TestResolveTokenForAuthKeepsFreshXAIOAuthToken(t *testing.T) {
+	t.Parallel()
+
+	auth := &coreauth.Auth{
+		Provider: "xai",
+		Metadata: map[string]any{
+			"auth_kind":     "oauth",
+			"access_token":  "current-access",
+			"refresh_token": "unused-refresh",
+			"expired":       time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+		},
+	}
+	token, errResolve := (&Handler{}).resolveTokenForAuth(context.Background(), auth)
+	if errResolve != nil {
+		t.Fatalf("resolveTokenForAuth() error = %v", errResolve)
+	}
+	if token != "current-access" {
+		t.Fatalf("token = %q, want current-access", token)
+	}
+}
+
+func TestResolveTokenForAuthUsesXAIAPIKey(t *testing.T) {
+	t.Parallel()
+
+	auth := &coreauth.Auth{
+		Provider:   "xai",
+		Attributes: map[string]string{"api_key": "xai-api-key"},
+	}
+	token, errResolve := (&Handler{}).resolveTokenForAuth(context.Background(), auth)
+	if errResolve != nil {
+		t.Fatalf("resolveTokenForAuth() error = %v", errResolve)
+	}
+	if token != "xai-api-key" {
+		t.Fatalf("token = %q, want xai-api-key", token)
 	}
 }

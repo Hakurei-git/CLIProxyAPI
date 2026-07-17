@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	xaiauth "github.com/router-for-me/CLIProxyAPI/v7/internal/auth/xai"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v7/sdk/proxyutil"
@@ -234,12 +235,136 @@ func (h *Handler) resolveTokenForAuth(ctx context.Context, auth *coreauth.Auth) 
 		return "", nil
 	}
 
-	if strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
+	switch strings.ToLower(strings.TrimSpace(auth.Provider)) {
+	case "antigravity":
 		token, errToken := h.refreshAntigravityOAuthAccessToken(ctx, auth)
 		return token, errToken
+	case "xai":
+		if isXAIOAuth(auth) {
+			token, errToken := h.refreshXAIOAuthAccessToken(ctx, auth)
+			return token, errToken
+		}
 	}
 
 	return tokenValueForAuth(auth), nil
+}
+
+func isXAIOAuth(auth *coreauth.Auth) bool {
+	if auth == nil || len(auth.Metadata) == 0 {
+		return false
+	}
+	if strings.EqualFold(stringValue(auth.Metadata, "auth_kind"), "oauth") {
+		return true
+	}
+	return stringValue(auth.Metadata, "refresh_token") != ""
+}
+
+func (h *Handler) refreshXAIOAuthAccessToken(ctx context.Context, auth *coreauth.Auth) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if auth == nil {
+		return "", nil
+	}
+	if len(auth.Metadata) == 0 {
+		return "", fmt.Errorf("xai oauth metadata missing")
+	}
+
+	current := strings.TrimSpace(tokenValueFromMetadata(auth.Metadata))
+	if current != "" && !xaiTokenNeedsRefresh(auth.Metadata) {
+		return current, nil
+	}
+
+	refreshToken := stringValue(auth.Metadata, "refresh_token")
+	if refreshToken == "" {
+		return "", fmt.Errorf("xai refresh token missing")
+	}
+
+	tokenEndpoint := stringValue(auth.Metadata, "token_endpoint")
+	var cfg *config.Config
+	if h != nil {
+		cfg = h.cfg
+	}
+	service := xaiauth.NewXAIAuthWithProxyURL(cfg, auth.ProxyURL)
+	tokenData, errRefresh := service.RefreshTokens(ctx, refreshToken, tokenEndpoint)
+	if errRefresh != nil {
+		return "", fmt.Errorf("xai oauth token refresh failed: %w", errRefresh)
+	}
+	if tokenData == nil || strings.TrimSpace(tokenData.AccessToken) == "" {
+		return "", fmt.Errorf("xai oauth token refresh returned empty access_token")
+	}
+
+	now := time.Now().UTC()
+	metadata := auth.Metadata
+	metadata["type"] = "xai"
+	metadata["auth_kind"] = "oauth"
+	metadata["access_token"] = strings.TrimSpace(tokenData.AccessToken)
+	if strings.TrimSpace(tokenData.RefreshToken) != "" {
+		metadata["refresh_token"] = strings.TrimSpace(tokenData.RefreshToken)
+	}
+	if strings.TrimSpace(tokenData.IDToken) != "" {
+		metadata["id_token"] = strings.TrimSpace(tokenData.IDToken)
+	}
+	if strings.TrimSpace(tokenData.TokenType) != "" {
+		metadata["token_type"] = strings.TrimSpace(tokenData.TokenType)
+	}
+	if tokenData.ExpiresIn > 0 {
+		metadata["expires_in"] = tokenData.ExpiresIn
+	}
+	if strings.TrimSpace(tokenData.Expire) != "" {
+		metadata["expired"] = strings.TrimSpace(tokenData.Expire)
+	}
+	if strings.TrimSpace(tokenData.Email) != "" {
+		metadata["email"] = strings.TrimSpace(tokenData.Email)
+	}
+	if strings.TrimSpace(tokenData.Subject) != "" {
+		metadata["sub"] = strings.TrimSpace(tokenData.Subject)
+	}
+	if tokenEndpoint != "" {
+		metadata["token_endpoint"] = tokenEndpoint
+	}
+	if stringValue(metadata, "base_url") == "" {
+		metadata["base_url"] = xaiauth.DefaultAPIBaseURL
+	}
+	metadata["last_refresh"] = now.Format(time.RFC3339)
+
+	if auth.Attributes == nil {
+		auth.Attributes = make(map[string]string)
+	}
+	auth.Attributes["auth_kind"] = "oauth"
+	if strings.TrimSpace(auth.Attributes["base_url"]) == "" {
+		auth.Attributes["base_url"] = stringValue(metadata, "base_url")
+	}
+	auth.LastRefreshedAt = now
+	auth.UpdatedAt = now
+
+	if h != nil && h.authManager != nil {
+		_, _ = h.authManager.Update(ctx, auth)
+	}
+
+	return strings.TrimSpace(tokenData.AccessToken), nil
+}
+
+func xaiTokenNeedsRefresh(metadata map[string]any) bool {
+	if len(metadata) == 0 {
+		return true
+	}
+
+	lead := xaiauth.RefreshLead()
+	deadline := time.Now().Add(lead)
+	if expiry, ok := parseLastRefreshValue(metadata["expired"]); ok {
+		return !expiry.After(deadline)
+	}
+
+	expiresIn := int64Value(metadata["expires_in"])
+	if expiresIn > 0 {
+		if lastRefresh, ok := extractLastRefreshTimestamp(metadata); ok {
+			expiry := lastRefresh.Add(time.Duration(expiresIn) * time.Second)
+			return !expiry.After(deadline)
+		}
+	}
+
+	return true
 }
 
 func (h *Handler) refreshAntigravityOAuthAccessToken(ctx context.Context, auth *coreauth.Auth) (string, error) {
